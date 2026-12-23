@@ -3,6 +3,7 @@ import {
   Activity,
   ArrowRight,
   CheckCircle2,
+  Clock,
   Coins,
   Layers,
   Pause,
@@ -67,6 +68,18 @@ function loadSim(): SimState {
   };
 }
 
+function formatCountdown(ms: number): string {
+  if (ms <= 0) return 'EXPIRED';
+  const totalSec = Math.floor(ms / 1000);
+  const d = Math.floor(totalSec / 86400);
+  const h = Math.floor((totalSec % 86400) / 3600);
+  const m = Math.floor((totalSec % 3600) / 60);
+  const s = totalSec % 60;
+  const pad = (n: number) => String(n).padStart(2, '0');
+  if (d > 0) return `${d}d ${pad(h)}h ${pad(m)}m`;
+  return `${pad(h)}:${pad(m)}:${pad(s)}`;
+}
+
 interface ToastMsg {
   id: number;
   tone: 'ok' | 'warn' | 'err';
@@ -123,6 +136,7 @@ export default function App() {
   const [latencyMs, setLatencyMs] = useState<number | null>(null);
   const [lastUpdate, setLastUpdate] = useState('--');
   const [feedTick, setFeedTick] = useState(0);
+  const [nowMs, setNowMs] = useState(() => Date.now());
   const [selectedUid, setSelectedUid] = useState<string | null>(null);
   const [simState, setSimState] = useState<SimState>(loadSim);
   const [botMode, setBotMode] = useState<'local' | 'remote'>(() =>
@@ -133,6 +147,11 @@ export default function App() {
   );
   const [remoteStatus, setRemoteStatus] = useState<'offline' | 'connected'>('offline');
   const [toasts, setToasts] = useState<ToastMsg[]>([]);
+
+  useEffect(() => {
+    const id = setInterval(() => setNowMs(Date.now()), 1000);
+    return () => clearInterval(id);
+  }, []);
 
   useEffect(() => {
     localStorage.setItem('nullhive_bot_mode', botMode);
@@ -653,6 +672,28 @@ export default function App() {
     let totalMtm = 0;
     let deltaUnr = 0;
     let sharkUnr = 0;
+    let openExpectedNetUsd = 0;
+    let openExpectedNetInr = 0;
+    let manualExpectedNetInr = 0;
+    let autoExpectedNetInr = 0;
+    let manualCount = 0;
+    let autoCount = 0;
+    let netPortfolioDelta = 0;
+
+    const unlockMap = new Map<
+      string,
+      {
+        expiry: string;
+        expSettleMs: number;
+        count: number;
+        dUnlock: number;
+        sUnlock: number;
+        totalUnlock: number;
+        expectedNetUsd: number;
+        expectedNetInr: number;
+      }
+    >();
+
     const openEnriched = simState.open.map((pos) => {
       const live = rows.find((r) => r.key === pos.key && r.dir === pos.dir);
       const spotNow = live?.spot || pos.spotEntry;
@@ -674,8 +715,68 @@ export default function App() {
       deltaUnr += pos.dir === 'D2S' ? longUnr : shortUnr;
       sharkUnr += pos.dir === 'D2S' ? shortUnr : longUnr;
       totalMtm += mtm;
-      return { ...pos, mtm };
+
+      // Exact expected net profit (post-entry-fees & taxPct, OTM basis)
+      const grossLocked = (pos.sellEntry - pos.buyEntry) * pos.qty;
+      const preTaxExp = grossLocked - pos.entryFees;
+      const expTax = Math.max(0, taxPct >= 31.1 ? grossLocked : preTaxExp) * (taxPct / 100);
+      const expNetUsd = preTaxExp - expTax;
+      const secondFx = VENUE_SPECS[pos.secondVenue]?.fx ?? 88;
+      const expDInr = pos.dir === 'D2S'
+        ? (-pos.buyEntry * pos.qty - pos.entryFees * 0.35) * 85
+        : (pos.sellEntry * pos.qty - pos.entryFees * 0.35) * 85;
+      const expSInr = pos.dir === 'D2S'
+        ? (pos.sellEntry * pos.qty - pos.entryFees * 0.65) * secondFx
+        : (-pos.buyEntry * pos.qty - pos.entryFees * 0.65) * secondFx;
+      const expPreInr = expDInr + expSInr;
+      const expNetInr = expPreInr - Math.max(0, taxPct >= 31.1 ? grossLocked * ((85 + secondFx) / 2) : expPreInr) * (taxPct / 100);
+
+      openExpectedNetUsd += expNetUsd;
+      openExpectedNetInr += expNetInr;
+      const isManual = !pos.ruleTag || pos.ruleTag === 'MANUAL';
+      if (isManual) {
+        manualCount++;
+        manualExpectedNetInr += expNetInr;
+      } else {
+        autoCount++;
+        autoExpectedNetInr += expNetInr;
+      }
+
+      // Portfolio delta exposure (hedged legs net ~0; slight tilt reflects entry/live delta risk)
+      if (pos.pinRiskHrs && pos.pinRiskHrs > 0) {
+        const dSign = pos.type === 'Call' ? -1 : 1; // short leg tail exposure if long expires early
+        netPortfolioDelta += dSign * (pos.entryAbsDelta ?? live?.greeks.absDelta ?? 0) * pos.qty;
+      }
+
+      const uk = `${pos.expiry}|${pos.expSettleMs}`;
+      const prev = unlockMap.get(uk);
+      if (prev) {
+        prev.count += 1;
+        prev.dUnlock += pos.dLock;
+        prev.sUnlock += pos.sLock;
+        prev.totalUnlock += pos.dLock + pos.sLock;
+        prev.expectedNetUsd += expNetUsd;
+        prev.expectedNetInr += expNetInr;
+      } else {
+        unlockMap.set(uk, {
+          expiry: pos.expiry,
+          expSettleMs: pos.expSettleMs,
+          count: 1,
+          dUnlock: pos.dLock,
+          sUnlock: pos.sLock,
+          totalUnlock: pos.dLock + pos.sLock,
+          expectedNetUsd: expNetUsd,
+          expectedNetInr: expNetInr,
+        });
+      }
+
+      return { ...pos, mtm, expNetUsd, expNetInr, isManual, msLeft: pos.expSettleMs - nowMs };
     });
+
+    const unlockSchedule = [...unlockMap.values()]
+      .sort((a, b) => a.expSettleMs - b.expSettleMs)
+      .map((u) => ({ ...u, msLeft: u.expSettleMs - nowMs }));
+    const nextUnlock = unlockSchedule[0] || null;
 
     const dFree = Math.max(0, simState.delta.cash - simState.delta.locked);
     const sFree = Math.max(0, simState.shark.cash - simState.shark.locked);
@@ -685,8 +786,44 @@ export default function App() {
     const dBurnPct = Math.max(0, (-deltaUnr / Math.max(1, simState.delta.cash)) * 100);
     const sBurnPct = Math.max(0, (-sharkUnr / Math.max(1, simState.shark.cash)) * 100);
     const rebalance = calcRebalanceAdvice(simState.delta.cash + deltaUnr, simState.shark.cash + sharkUnr);
-    return { openEnriched, totalMtm, dFree, sFree, totalUsed, totalLeft, totalEq, dBurnPct, sBurnPct, rebalance };
-  }, [simState, rows]);
+
+    const realizedInr = simState.realizedNetUsd * 86.5;
+    const cumulativeExpectedNetUsd = simState.realizedNetUsd + openExpectedNetUsd;
+    const cumulativeExpectedNetInr = realizedInr + openExpectedNetInr;
+    const lockedInr = simState.delta.locked * 85 + simState.shark.locked * 88;
+    const weightedLockedRocInr = lockedInr > 0 ? (openExpectedNetInr / lockedInr) * 100 : 0;
+    const closedCount = simState.closed.length;
+    const winCount = simState.closed.filter((c) => c.finalNet >= 0).length;
+    const winRatePct = closedCount > 0 ? (winCount / closedCount) * 100 : 100;
+
+    return {
+      openEnriched,
+      totalMtm,
+      dFree,
+      sFree,
+      totalUsed,
+      totalLeft,
+      totalEq,
+      dBurnPct,
+      sBurnPct,
+      rebalance,
+      openExpectedNetUsd,
+      openExpectedNetInr,
+      manualExpectedNetInr,
+      autoExpectedNetInr,
+      manualCount,
+      autoCount,
+      cumulativeExpectedNetUsd,
+      cumulativeExpectedNetInr,
+      lockedInr,
+      weightedLockedRocInr,
+      netPortfolioDelta,
+      closedCount,
+      winRatePct,
+      unlockSchedule,
+      nextUnlock,
+    };
+  }, [simState, rows, taxPct, nowMs]);
 
   // Automated 80% Short-Margin Burn Circuit Breaker (Approach B — closes BOTH legs before liquidation!)
   useEffect(() => {
@@ -935,6 +1072,80 @@ export default function App() {
             </div>
           </CardContent>
         </Card>
+      </section>
+
+      {/* Band 1B: Hedge-Fund Desk Telemetry Strip (Cumulative Expected Net + Live Margin Unlock Countdown) */}
+      <section className="px-5 pt-2.5 grid grid-cols-2 gap-2.5 md:grid-cols-3 xl:grid-cols-5">
+        <div
+          onClick={() => setActiveTab('sim')}
+          className="rounded-xl border border-emerald-500/35 bg-background-primary-default px-3.5 py-2.5 cursor-pointer hover:border-emerald-400/60 transition-colors"
+        >
+          <div className="text-[10px] font-semibold uppercase tracking-wider text-text-tertiary">
+            Cumulative Expected Net
+          </div>
+          <div className={cx('font-mono-tabular text-title-3-semibold leading-tight mt-0.5', simTelemetry.cumulativeExpectedNetInr >= 0 ? 'text-status-lime-text' : 'text-status-rose-text')}>
+            {fmtInr(simTelemetry.cumulativeExpectedNetInr)}
+            <span className="ml-1.5 text-[11px] font-medium text-text-tertiary">
+              ({fmtUsd(simTelemetry.cumulativeExpectedNetUsd, 2)})
+            </span>
+          </div>
+          <div className="text-[10px] font-mono-tabular text-text-tertiary truncate mt-0.5">
+            Man ({simTelemetry.manualCount}): {fmtInr(simTelemetry.manualExpectedNetInr)} · Auto ({simTelemetry.autoCount}): {fmtInr(simTelemetry.autoExpectedNetInr)}
+          </div>
+        </div>
+
+        <div
+          onClick={() => setActiveTab('sim')}
+          className="rounded-xl border border-amber-500/35 bg-background-primary-default px-3.5 py-2.5 cursor-pointer hover:border-amber-400/60 transition-colors"
+        >
+          <div className="text-[10px] font-semibold uppercase tracking-wider text-text-tertiary flex items-center gap-1">
+            <Clock className="h-3 w-3 text-amber-400" /> Next Margin Free In
+          </div>
+          <div className="font-mono-tabular text-title-3-semibold text-amber-300 leading-tight mt-0.5">
+            {simTelemetry.nextUnlock ? formatCountdown(simTelemetry.nextUnlock.msLeft) : '100% FREE'}
+          </div>
+          <div className="text-[10px] font-mono-tabular text-text-tertiary truncate mt-0.5">
+            {simTelemetry.nextUnlock
+              ? `Unlocks ${fmtUsd(simTelemetry.nextUnlock.totalUnlock, 0)} (${simTelemetry.nextUnlock.expiry.slice(5)} · ${simTelemetry.nextUnlock.count} pos)`
+              : `No collateral locked (${fmtUsd(simTelemetry.totalLeft, 0)} ready)`}
+          </div>
+        </div>
+
+        <div className="rounded-xl border border-border-button-default bg-background-primary-default px-3.5 py-2.5">
+          <div className="text-[10px] font-semibold uppercase tracking-wider text-text-tertiary">
+            Avg Locked ROC (₹)
+          </div>
+          <div className={cx('font-mono-tabular text-title-3-semibold leading-tight mt-0.5', simTelemetry.weightedLockedRocInr >= 0 ? 'text-status-lime-text' : 'text-status-rose-text')}>
+            {simTelemetry.weightedLockedRocInr.toFixed(2)}%
+          </div>
+          <div className="text-[10px] font-mono-tabular text-text-tertiary truncate mt-0.5">
+            On {fmtInr(simTelemetry.lockedInr)} locked ({fmtUsd(simTelemetry.totalUsed, 0)})
+          </div>
+        </div>
+
+        <div className="rounded-xl border border-border-button-default bg-background-primary-default px-3.5 py-2.5">
+          <div className="text-[10px] font-semibold uppercase tracking-wider text-text-tertiary">
+            Portfolio Tail Delta (ΣΔ)
+          </div>
+          <div className={cx('font-mono-tabular text-title-3-semibold leading-tight mt-0.5', Math.abs(simTelemetry.netPortfolioDelta) > 0.02 ? 'text-status-yellow-text' : 'text-status-lime-text')}>
+            {simTelemetry.netPortfolioDelta >= 0 ? `+${simTelemetry.netPortfolioDelta.toFixed(3)}` : simTelemetry.netPortfolioDelta.toFixed(3)}
+          </div>
+          <div className="text-[10px] font-mono-tabular text-text-tertiary truncate mt-0.5">
+            {Math.abs(simTelemetry.netPortfolioDelta) > 0.02 ? 'S→D +4h tail risk active' : 'Delta-neutral hedged'}
+          </div>
+        </div>
+
+        <div className="rounded-xl border border-border-button-default bg-background-primary-default px-3.5 py-2.5">
+          <div className="text-[10px] font-semibold uppercase tracking-wider text-text-tertiary">
+            Desk Realized / Win Rate
+          </div>
+          <div className={cx('font-mono-tabular text-title-3-semibold leading-tight mt-0.5', simState.realizedNetUsd >= 0 ? 'text-status-lime-text' : 'text-status-rose-text')}>
+            {fmtUsd(simState.realizedNetUsd, 2)}
+          </div>
+          <div className="text-[10px] font-mono-tabular text-text-tertiary truncate mt-0.5">
+            {simTelemetry.closedCount > 0 ? `${simTelemetry.winRatePct.toFixed(0)}% Win · ${simTelemetry.closedCount} settled` : 'No settled trades yet'}
+          </div>
+        </div>
       </section>
 
       {/* Band 2: Top Navigation Tabs + Clean Filter Strip */}
@@ -1632,6 +1843,56 @@ export default function App() {
             </div>
 
             <div className="space-y-4">
+              {/* Institutional Margin Release & Capital Unlock Timeline */}
+              {simTelemetry.unlockSchedule.length > 0 && (
+                <div className="rounded-2xl border border-amber-500/35 bg-background-primary-default p-4 space-y-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <h3 className="text-headline-medium text-text-primary flex items-center gap-2">
+                      <Clock className="h-4 w-4 text-amber-400" />
+                      Margin Release &amp; Capital Unlock Schedule
+                    </h3>
+                    <span className="text-caption-1-regular font-mono-tabular text-amber-300">
+                      Cumulative Open Exp Net: <strong>{fmtInr(simTelemetry.openExpectedNetInr)}</strong> ({fmtUsd(simTelemetry.openExpectedNetUsd, 2)})
+                    </span>
+                  </div>
+                  <div className="space-y-2">
+                    {simTelemetry.unlockSchedule.map((u) => {
+                      const pctOfLocked = Math.min(100, Math.round((u.totalUnlock / Math.max(1, simTelemetry.totalUsed)) * 100));
+                      return (
+                        <div
+                          key={`${u.expiry}-${u.expSettleMs}`}
+                          className="rounded-xl border border-separator-border bg-background-secondary-default px-3 py-2.5 space-y-1.5 font-mono-tabular text-[11.5px]"
+                        >
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div className="flex items-center gap-2">
+                              <strong className="text-text-primary">{u.expiry}</strong>
+                              <Chip variant="caption" color="soft">{u.count} trade{u.count > 1 ? 's' : ''}</Chip>
+                              <span className="text-amber-300 font-semibold">
+                                Free in {formatCountdown(u.msLeft)}
+                              </span>
+                            </div>
+                            <div className="flex items-center gap-3">
+                              <span className="text-text-secondary">
+                                Unlocks <strong>{fmtUsd(u.totalUnlock, 0)}</strong> (Δ {fmtUsd(u.dUnlock, 0)} + S {fmtUsd(u.sUnlock, 0)})
+                              </span>
+                              <strong className={u.expectedNetInr >= 0 ? 'text-status-lime-text' : 'text-status-rose-text'}>
+                                Exp {fmtInr(u.expectedNetInr)}
+                              </strong>
+                            </div>
+                          </div>
+                          <div className="h-1.5 w-full overflow-hidden rounded-full bg-background-primary-default">
+                            <div
+                              className="h-full rounded-full bg-gradient-to-r from-amber-500 to-emerald-400 transition-all duration-300"
+                              style={{ width: `${pctOfLocked}%` }}
+                            />
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
               <div className="rounded-2xl border border-border-button-default bg-background-primary-default p-4">
                 <h3 className="text-headline-medium text-text-primary mb-2.5">Running Simulated Trades ({simTelemetry.openEnriched.length})</h3>
                 {simTelemetry.openEnriched.length === 0 ? (
@@ -1645,15 +1906,23 @@ export default function App() {
                         <div className="flex justify-between items-center gap-1.5">
                           <strong>{p.asset} {p.strike.toLocaleString()} {p.type} ({p.expiry.slice(5)})</strong>
                           <div className="flex items-center gap-1">
-                            {p.ruleTag && <Chip variant="caption" color="purple">{p.ruleTag}</Chip>}
+                            {p.ruleTag && <Chip variant="caption" color={p.isManual ? 'purple' : 'blue'}>{p.ruleTag}</Chip>}
                             <Chip variant="caption" color="lime">{p.diffPct.toFixed(0)}%</Chip>
                           </div>
                         </div>
                         <div className="text-text-secondary">
                           Buy {p.dir === 'D2S' ? 'Delta' : 'Shark'} {fmtPrice(p.buyEntry)} → Sell {p.dir === 'D2S' ? 'Shark' : 'Delta'} {fmtPrice(p.sellEntry)} · Qty {p.qty}
                         </div>
-                        <div className="text-text-tertiary text-[11px]">
-                          Margin Locked: Δ {fmtUsd(p.dLock, 1)} + Shark {fmtUsd(p.sLock, 1)}
+                        <div className="flex flex-wrap items-center justify-between gap-1 text-[11px]">
+                          <span className="text-text-tertiary">
+                            Locked: Δ {fmtUsd(p.dLock, 1)} + S {fmtUsd(p.sLock, 1)}
+                          </span>
+                          <span className="text-amber-300 font-semibold">
+                            Free in {formatCountdown(p.msLeft)}
+                          </span>
+                        </div>
+                        <div className="text-[11px] flex items-center justify-between text-text-secondary">
+                          <span>Exp Net: <strong className={p.expNetInr >= 0 ? 'text-status-lime-text' : 'text-status-rose-text'}>{fmtInr(p.expNetInr)} ({fmtUsd(p.expNetUsd, 2)})</strong></span>
                         </div>
                         <div className="flex justify-between items-center pt-1.5 border-t border-separator-border">
                           <span className={p.mtm >= 0 ? 'text-status-lime-text font-semibold' : 'text-status-rose-text font-semibold'}>
