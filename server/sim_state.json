@@ -1,0 +1,28 @@
+{
+  "delta": {
+    "cash": 500.0,
+    "locked": 0.0
+  },
+  "shark": {
+    "cash": 500.0,
+    "locked": 0.0
+  },
+  "open": [],
+  "closed": [],
+  "realizedNetUsd": 0.0,
+  "bot": {
+    "mode": "github-actions-24x7",
+    "updatedAt": "11:06:51 UTC",
+    "updatedAtMs": 1798024011477,
+    "uptimeSec": 1,
+    "scanCount": 210,
+    "matchedCount": 532,
+    "eligibleCount": 0,
+    "autoSimEnabled": true,
+    "safeBuffer75": true,
+    "taxPct": 0.0,
+    "lastAction": "Initialized $500+$500 autonomous paper desk",
+    "topEligible": [],
+    "rebalanceAlert": ""
+  }
+}

@@ -1,0 +1,15 @@
+[Unit]
+Description=Nullhive 24/7 Autonomous Options Arbitrage Sim Bot
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=azureuser
+WorkingDirectory=/opt/nullhive-pro/server
+ExecStart=/usr/bin/python3 /opt/nullhive-pro/server/sim_daemon.py --interval 1.5 --persist-ticks 2 --max-open 8 --serve-port 8787 --bind 127.0.0.1
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
