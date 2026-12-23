@@ -1,4 +1,4 @@
-name: 24/7 Autonomous Sim Bot (Zero Card, $0 Forever)
+name: 24/7 Autonomous Sim Bot (Zero Card, <=3s Live Loop)
 
 on:
   schedule:
@@ -15,6 +15,7 @@ concurrency:
 jobs:
   scan-and-sim:
     runs-on: ubuntu-latest
+    timeout-minutes: 6
     steps:
       - uses: actions/checkout@v4
 
@@ -22,21 +23,22 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Run 1 live Delta+Bybit scan & update sim_state.json
+      - name: Run continuous 3.0s Delta+Bybit live loop (270s window)
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
         run: |
-          python3 server/sim_daemon.py --step-state --persist-ticks 1 --max-open 8 --state-file server/sim_state.json
+          python3 server/sim_daemon.py --step-state --interval 3.0 --duration-sec 270 --persist-ticks 2 --max-open 8 --state-file server/sim_state.json
 
       - name: Persist updated sim_state.json in Git
         run: |
           git config user.name "alladin-bot[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git pull --rebase --autostash || true
           git add server/sim_state.json
           if git diff --cached --quiet; then
             echo "No state change to commit."
           else
-            git commit -m "bot: update 24/7 sim_state.json [skip ci]"
+            git commit -m "bot: update 24/7 sim_state.json (3s loop) [skip ci]"
             git push
           fi

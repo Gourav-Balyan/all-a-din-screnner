@@ -813,6 +813,7 @@ def main():
     parser = argparse.ArgumentParser(description="All-a-Din Screnner 24/7 Autonomous Arbitrage Sim Daemon")
     parser.add_argument("--once", action="store_true", help="Run a single live market scan & print matching rules")
     parser.add_argument("--step-state", action="store_true", help="Run one autonomous scan+update cycle, save JSON state, and exit (for GitHub Actions 24/7 cron)")
+    parser.add_argument("--duration-sec", type=float, default=0.0, help="If >0 with --step-state, keep polling every --interval seconds for this duration before exiting")
     parser.add_argument("--interval", type=float, default=1.5, help="Scan interval seconds (default 1.5)")
     parser.add_argument("--persist-ticks", type=int, default=2, help="Consecutive scans before auto-entry (default 2)")
     parser.add_argument("--max-open", type=int, default=8, help="Maximum simultaneous open sim trades (default 8)")
@@ -836,13 +837,26 @@ def main():
 
     if args.step_state:
         st = load_state(args.state_file, not args.full_pot, args.tax_pct)
-        matched, live_lookup, candidates = fetch_and_evaluate(float(st["bot"].get("taxPct", args.tax_pct)))
-        st["bot"]["matchedCount"] = matched
-        st["bot"]["mode"] = "github-actions-24x7"
-        streak = {c["uid"]: args.persist_ticks for c in candidates}
-        step_simulation(st, live_lookup, candidates, streak, args.persist_ticks, args.max_open)
-        save_state(args.state_file, st)
-        print(f"[step-state] Matched={matched} | Eligible={len(candidates)} | Open={len(st['open'])} | Scan#{st['bot']['scanCount']}")
+        st["bot"]["mode"] = "github-actions-3s-loop" if args.duration_sec > 0 else "github-actions-24x7"
+        deadline = time.time() + max(0.0, args.duration_sec)
+        streak = {}
+        cycles = 0
+        while True:
+            t0 = time.time()
+            try:
+                cur_tax = float(st["bot"].get("taxPct", args.tax_pct))
+                matched, live_lookup, candidates = fetch_and_evaluate(cur_tax)
+                st["bot"]["matchedCount"] = matched
+                step_simulation(st, live_lookup, candidates, streak, args.persist_ticks, args.max_open)
+                save_state(args.state_file, st)
+                cycles += 1
+            except Exception as exc:
+                print(f"[step-state ERR] {exc}")
+            if args.duration_sec <= 0 or time.time() >= deadline:
+                break
+            elapsed = time.time() - t0
+            time.sleep(max(0.25, args.interval - elapsed))
+        print(f"[step-state] Cycles={cycles} | Matched={st['bot'].get('matchedCount', 0)} | Open={len(st['open'])} | Scan#{st['bot']['scanCount']}")
         return
 
     ctx = DaemonServerContext()
