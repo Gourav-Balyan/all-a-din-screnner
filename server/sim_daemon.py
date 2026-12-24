@@ -201,27 +201,36 @@ def evaluate_eligibility(
     enforce_delta_gate: bool = True,
     enforce_s2d_pin_gate: bool = True,
     block_s2d_hrs: float = 6.0,
+    buy_price: float = 999.0,
+    final_net_inr: float = 999.0,
+    roc_inr_pct: float = 99.0,
+    roc_inr_per_day: float = 99.0,
 ):
-    if final_net <= 0:
-        return False, "", "Net profit <= $0 after fees/tax"
+    if final_net <= 0 or final_net_inr <= 0:
+        return False, "", "Net profit <= 0 (USD/INR) after fees/FX/tax"
     if fillable_sz < 0.05:
         return False, "", f"Thin liquidity (<0.05 {asset})"
+    min_prem = 10.0 if asset == "BTC" else 1.5
+    if buy_price < min_prem:
+        return False, "", f"Blocked: Penny option (${buy_price:.2f} < ${min_prem:.2f} min)"
     if diff_pct >= 700.0:
-        return True, "ANY ≥700%", "Eligible (Case 3: Any Expiry ≥700%)"
-    if diff_pct >= 450.0:
-        return True, "ALL ≥450%", "Eligible (Scenario 2: Daily/Wk/Mo ≥450%)"
+        return True, "ANY ≥700%", "Eligible (Rule v3 · Case 3: ≥700%)"
     dte_hrs = dte_days * 24.0
     if enforce_s2d_pin_gate and route_dir == "S2D" and dte_hrs <= block_s2d_hrs:
         return False, "", f"Blocked: Naked +4h S2D pin-risk ({dte_hrs:.1f}h <= {block_s2d_hrs:.0f}h)"
     if enforce_delta_gate and abs_delta > max_abs_delta:
         return False, "", f"Blocked: High Gamma |Δ|={abs_delta:.2f} > {max_abs_delta:.2f}"
-    if diff_pct >= 100.0:
-        if bucket == "TODAY_NEXT":
-            return True, "0–1D ≥100%", "Eligible (Rule 1: 0–1 DTE ≥100%)"
-        if dte_days < 2.5:
-            return True, "<2.5D ≥100%", f"Eligible (Wk/Mo <2.5d Exception: {dte_days:.1f}d & ≥100%)"
-        return False, "", f"{bucket} ({dte_days:.1f}d ≥ 2.5d) requires ≥450%"
-    return False, "", f"Diff {diff_pct:.1f}% < 100%"
+    eff_ok = roc_inr_per_day >= 0.5 or (route_dir == "D2S" and roc_inr_pct >= 2.0)
+    if not eff_ok:
+        return False, "", f"Blocked: Low ROC ({roc_inr_per_day:.2f}%/d < 0.50%/d & ROC {roc_inr_pct:.2f}% < 2%)"
+    if diff_pct >= 450.0:
+        return True, "ALL ≥450%", "Eligible (Rule v3 · ≥450% High ROC)"
+    if diff_pct >= 100.0 and (bucket == "TODAY_NEXT" or dte_days < 2.5):
+        tag = "0–1D ≥100%" if bucket == "TODAY_NEXT" else "<2.5D ≥100%"
+        return True, tag, f"Eligible (Rule v3 · ≥100% @ {roc_inr_per_day:.2f}%/d)"
+    if route_dir == "D2S" and roc_inr_pct >= 2.0:
+        return True, "D→S ≥2%ROC", f"Eligible (Rule v3 · Safe D→S {roc_inr_pct:.2f}% INR ROC)"
+    return True, "FAST ≥0.5%/d", f"Eligible (Rule v3 · Fast Growth {roc_inr_per_day:.2f}%/d)"
 
 
 def fetch_json(url: str, timeout: float = 8.0) -> dict:
@@ -445,9 +454,19 @@ def fetch_and_evaluate(tax_pct: float = 0.0) -> tuple[int, dict, list]:
             mark_ref = max(d.get("mark") or 0.0, b.get("mark") or 0.0, 0.5 * (buy_px + sell_px))
             greeks = calc_option_greeks(spot, d["strike"], exp_info["dteDays"], d["type"], mark_ref)
 
+            d_inr = -(buy_px + d_fee) * 85.0 if route_dir == "D2S" else (sell_px - d_fee) * 85.0
+            s_inr = (sell_px - s_fee) * 88.0 if route_dir == "D2S" else -(buy_px + s_fee) * 88.0
+            pre_tax_inr = d_inr + s_inr
+            final_net_inr = pre_tax_inr - max(0.0, gross * 86.5 if is_vda else pre_tax_inr) * (tax_pct / 100.0)
+            m1_inr = d_m1 * 85.0 + s_m1 * 88.0
+            roc_inr_pct = (final_net_inr / m1_inr) * 100.0 if m1_inr > 0 else 0.0
+            roc_inr_per_day = roc_inr_pct / max(0.5, exp_info["dteDays"])
+
             elig, rule_tag, reason = evaluate_eligibility(
                 d["asset"], diff_pct, final_net, fillable, exp_info["bucket"], exp_info["dteDays"],
                 route_dir=route_dir, abs_delta=greeks["absDelta"],
+                buy_price=buy_px, final_net_inr=final_net_inr,
+                roc_inr_pct=roc_inr_pct, roc_inr_per_day=roc_inr_per_day,
             )
             if elig:
                 candidates.append({
@@ -469,6 +488,9 @@ def fetch_and_evaluate(tax_pct: float = 0.0) -> tuple[int, dict, list]:
                     "dFee1": d_fee,
                     "sFee1": s_fee,
                     "finalNet1": final_net,
+                    "finalNet1Inr": round(final_net_inr, 2),
+                    "rocInrPct": round(roc_inr_pct, 3),
+                    "rocInrPerDay": round(roc_inr_per_day, 3),
                     "dMargin1": d_m1,
                     "sMargin1": s_m1,
                     "ruleTag": rule_tag,
@@ -478,7 +500,7 @@ def fetch_and_evaluate(tax_pct: float = 0.0) -> tuple[int, dict, list]:
                     "pinRiskHrs": 4 if route_dir == "S2D" else 0,
                 })
 
-    candidates.sort(key=lambda r: (r["diffPct"], r["finalNet1"]), reverse=True)
+    candidates.sort(key=lambda r: (r["rocInrPerDay"], r["rocInrPct"], r["finalNet1"]), reverse=True)
     return len(matched_keys), live_lookup, candidates
 
 

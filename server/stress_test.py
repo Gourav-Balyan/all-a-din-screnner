@@ -15,30 +15,38 @@ import sim_daemon as s
 
 
 def test_eligibility_and_risk_gates():
-    # Core 4 rules + boundary precision
-    assert s.evaluate_eligibility("BTC", 99.9, 10, 0.1, "TODAY_NEXT", 0.5, "D2S", 0.12)[0] is False
-    assert s.evaluate_eligibility("BTC", 100.0, 10, 0.1, "TODAY_NEXT", 0.5, "D2S", 0.12)[1] == "0–1D ≥100%"
-    assert s.evaluate_eligibility("ETH", 105.0, 10, 0.1, "WEEKLY", 2.49, "D2S", 0.15)[1] == "<2.5D ≥100%"
-    assert s.evaluate_eligibility("ETH", 105.0, 10, 0.1, "MONTHLY", 2.49, "D2S", 0.15)[1] == "<2.5D ≥100%"
-    assert s.evaluate_eligibility("BTC", 150.0, 10, 0.1, "WEEKLY", 2.50, "D2S", 0.15)[0] is False
-    assert s.evaluate_eligibility("BTC", 449.9, 10, 0.1, "MONTHLY", 14.0, "D2S", 0.15)[0] is False
-    assert s.evaluate_eligibility("BTC", 450.0, 10, 0.1, "TODAY_NEXT", 0.5, "D2S", 0.15)[1] == "ALL ≥450%"
-    assert s.evaluate_eligibility("BTC", 450.0, 10, 0.1, "WEEKLY", 5.0, "D2S", 0.15)[1] == "ALL ≥450%"
-    assert s.evaluate_eligibility("BTC", 450.0, 10, 0.1, "MONTHLY", 20.0, "D2S", 0.15)[1] == "ALL ≥450%"
-    assert s.evaluate_eligibility("BTC", 700.0, 10, 0.1, "TODAY_NEXT", 0.1, "S2D", 0.45)[1] == "ANY ≥700%"
-    assert s.evaluate_eligibility("BTC", 700.0, 10, 0.1, "MONTHLY", 25.0, "S2D", 0.45)[1] == "ANY ≥700%"
+    # Rule v3 Penny-Option Trap Killers
+    ok, _, reason = s.evaluate_eligibility("BTC", 100.0, 2.0, 0.1, "TODAY_NEXT", 0.5, "D2S", 0.05, buy_price=2.0)
+    assert ok is False and "Penny option" in reason, f"Expected BTC penny block, got {reason}"
+    ok, _, reason = s.evaluate_eligibility("ETH", 233.0, 0.2, 1.8, "WEEKLY", 1.7, "D2S", 0.02, buy_price=0.06)
+    assert ok is False and "Penny option" in reason, f"Expected ETH penny block, got {reason}"
+
+    # Rule v3 Negative INR FX Illusion Killer
+    ok, _, _ = s.evaluate_eligibility("BTC", 10.0, 2.5, 0.1, "TODAY_NEXT", 0.5, "S2D", 0.10, buy_price=1000.0, final_net_inr=-118.0)
+    assert ok is False
+
+    # Rule v3 Capital-Efficiency Gate (Low ROC blocked even on >=100%!)
+    ok, _, reason = s.evaluate_eligibility("BTC", 120.0, 10.0, 0.1, "TODAY_NEXT", 0.5, "D2S", 0.10, buy_price=25.0, final_net_inr=850.0, roc_inr_pct=0.10, roc_inr_per_day=0.10)
+    assert ok is False and "Low ROC" in reason, f"Expected low ROC block, got {reason}"
+
+    # Rule v3 Eligible Winners
+    assert s.evaluate_eligibility("BTC", 120.0, 10.0, 0.1, "TODAY_NEXT", 0.5, "D2S", 0.12, buy_price=25.0, final_net_inr=850.0, roc_inr_pct=2.5, roc_inr_per_day=1.2)[1] == "0–1D ≥100%"
+    assert s.evaluate_eligibility("ETH", 105.0, 10.0, 0.1, "WEEKLY", 2.49, "D2S", 0.15, buy_price=5.0, final_net_inr=850.0, roc_inr_pct=1.8, roc_inr_per_day=0.75)[1] == "<2.5D ≥100%"
+    assert s.evaluate_eligibility("BTC", 32.8, 50.0, 0.1, "MONTHLY", 36.9, "D2S", 0.03, buy_price=192.0, final_net_inr=5060.0, roc_inr_pct=2.47, roc_inr_per_day=0.07)[1] == "D→S ≥2%ROC"
+    assert s.evaluate_eligibility("ETH", 25.0, 1.4, 0.2, "TODAY_NEXT", 0.9, "S2D", 0.25, buy_price=7.4, final_net_inr=100.0, roc_inr_pct=0.81, roc_inr_per_day=0.92)[1] == "FAST ≥0.5%/d"
+    assert s.evaluate_eligibility("BTC", 450.0, 100.0, 0.1, "MONTHLY", 20.0, "D2S", 0.15, buy_price=25.0, final_net_inr=8500.0, roc_inr_pct=12.0, roc_inr_per_day=0.6)[1] == "ALL ≥450%"
+    assert s.evaluate_eligibility("BTC", 700.0, 100.0, 0.1, "MONTHLY", 25.0, "S2D", 0.45, buy_price=25.0, final_net_inr=8500.0, roc_inr_pct=12.0, roc_inr_per_day=0.6)[1] == "ANY ≥700%"
 
     # Hard Anti-Liquidation Risk Gates
-    ok, _, reason = s.evaluate_eligibility("BTC", 140.0, 12, 0.1, "TODAY_NEXT", 0.5, "D2S", abs_delta=0.42)
+    ok, _, reason = s.evaluate_eligibility("BTC", 140.0, 12.0, 0.1, "TODAY_NEXT", 0.5, "D2S", abs_delta=0.42, buy_price=25.0)
     assert ok is False and "High Gamma" in reason, f"Expected delta block, got {reason}"
-
-    ok, _, reason = s.evaluate_eligibility("BTC", 140.0, 12, 0.1, "TODAY_NEXT", 0.2, "S2D", abs_delta=0.10)
+    ok, _, reason = s.evaluate_eligibility("BTC", 140.0, 12.0, 0.1, "TODAY_NEXT", 0.2, "S2D", abs_delta=0.10, buy_price=25.0)
     assert ok is False and "S2D pin-risk" in reason, f"Expected S2D pin block, got {reason}"
 
     # Thin book & negative net
-    assert s.evaluate_eligibility("BTC", 200.0, 12, 0.04, "TODAY_NEXT", 0.5, "D2S", 0.10)[0] is False
-    assert s.evaluate_eligibility("BTC", 200.0, -0.5, 0.10, "TODAY_NEXT", 0.5, "D2S", 0.10)[0] is False
-    print("[PASS] 1/6 Eligibility & Risk Gate Regression (15 assertions)")
+    assert s.evaluate_eligibility("BTC", 200.0, 12.0, 0.04, "TODAY_NEXT", 0.5, "D2S", 0.10, buy_price=25.0)[0] is False
+    assert s.evaluate_eligibility("BTC", 200.0, -0.5, 0.10, "TODAY_NEXT", 0.5, "D2S", 0.10, buy_price=25.0)[0] is False
+    print("[PASS] 1/6 Rule v3 Eligibility, Penny-Killer & Risk Gates (14 assertions)")
 
 
 def test_bs_greeks_stability():

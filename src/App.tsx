@@ -438,16 +438,25 @@ export default function App() {
     [simState, safeBuffer75, saveSim, pushToast],
   );
 
-  // Auto-Sim Trigger (runs locally when botMode === 'local'; respects 4 rules + 75% buffer, up to 8 open trades)
+  // Auto-Sim Rule v3 Trigger: Ranks by Growth/Day (rocInrPerDay) & preserves 25% Sniper Reserve unless fat jackpot (>=100% on $20+ BTC / $3+ ETH)
   useEffect(() => {
     if (botMode === 'remote' || !autoSim || !rows.length || simState.open.length >= 8) return;
     const bestElig = rows
-      .filter((r) => r.simEligible && !simState.open.some((p) => p.uid === r.uid))
-      .sort((a, b) => b.diffPct - a.diffPct)[0];
+      .filter((r) => {
+        if (!r.simEligible || simState.open.some((p) => p.uid === r.uid)) return false;
+        const isJackpot = r.diffPct >= 100 && r.buyPrice >= (r.asset === 'BTC' ? 20 : 3);
+        if (!isJackpot && safeBuffer75) {
+          const dFreeRatio = Math.max(0, simState.delta.cash - simState.delta.locked) / Math.max(1, simState.delta.cash);
+          const sFreeRatio = Math.max(0, simState.shark.cash - simState.shark.locked) / Math.max(1, simState.shark.cash);
+          if (dFreeRatio < 0.25 || sFreeRatio < 0.25) return false;
+        }
+        return true;
+      })
+      .sort((a, b) => b.rocInrPerDay - a.rocInrPerDay || b.rocInrPct - a.rocInrPct)[0];
     if (bestElig) {
       executeSimTrade(bestElig, false);
     }
-  }, [botMode, rows, autoSim, simState.open, executeSimTrade]);
+  }, [botMode, rows, autoSim, safeBuffer75, simState, executeSimTrade]);
 
   const settleSimPos = useCallback(
     (posId: string, mode: 'OTM' | 'CLOSE_MARKET') => {
@@ -1596,7 +1605,7 @@ export default function App() {
                 <div>
                   <h2 className="text-headline-medium text-text-primary">Simulated Wallet ($500 + $500)</h2>
                   <p className="text-caption-1-regular text-text-tertiary">
-                    Rules: ≥100% (0–1D or &lt;2.5d Wk/Mo) · ≥450% (Daily/Wk/Mo Anytime) · ≥700% (Any Expiry)
+                    Rule v3: ≥$10 BTC / ≥$1.50 ETH · INR&gt;0 · ≥0.50%/d (or D→S ≥2% ROC) · Ranked by %/Day · 25% Sniper Reserve
                   </p>
                 </div>
                 <Button

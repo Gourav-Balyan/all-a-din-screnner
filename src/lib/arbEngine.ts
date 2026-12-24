@@ -555,13 +555,30 @@ export function evaluateSimEligibility(params: {
   dteDays: number;
   dir?: RouteDir;
   absDelta?: number;
+  buyPrice?: number;
+  finalNetInr?: number;
+  rocInrPct?: number;
+  rocInrPerDay?: number;
   riskCfg?: Partial<RiskConfig>;
 }): { simEligible: boolean; simRuleTag: string; filterReason: string } {
-  const { asset, diffPct, finalNetUsd, fillableSz, bucket, dteDays, dir = 'D2S', absDelta = 0 } = params;
+  const {
+    asset,
+    diffPct,
+    finalNetUsd,
+    fillableSz,
+    bucket,
+    dteDays,
+    dir = 'D2S',
+    absDelta = 0,
+    buyPrice = 999,
+    finalNetInr = finalNetUsd * 85,
+    rocInrPct = 99,
+    rocInrPerDay = 99,
+  } = params;
   const cfg = { ...DEFAULT_RISK_CONFIG, ...(params.riskCfg || {}) };
 
-  if (finalNetUsd <= 0) {
-    return { simEligible: false, simRuleTag: '', filterReason: 'Net profit <= $0 after fees/tax' };
+  if (finalNetUsd <= 0 || finalNetInr <= 0) {
+    return { simEligible: false, simRuleTag: '', filterReason: 'Net profit <= 0 (USD/INR) after fees/FX/tax' };
   }
   if (fillableSz < 0.05) {
     return { simEligible: false, simRuleTag: '', filterReason: `Thin liquidity (<0.05 ${asset})` };
@@ -570,16 +587,22 @@ export function evaluateSimEligibility(params: {
     return { simEligible: false, simRuleTag: '', filterReason: 'XAUT excluded from Delta+Shark $500+$500 desk' };
   }
 
-  // Case 3 (Universal Override): >= 700% bypasses DTE & soft gates
-  if (diffPct >= 700) {
-    return { simEligible: true, simRuleTag: 'ANY ≥700%', filterReason: 'Eligible (Case 3: Any Expiry ≥700%)' };
-  }
-  // Scenario 2 (Daily, Weekly, Monthly Override): >= 450%
-  if (diffPct >= 450) {
-    return { simEligible: true, simRuleTag: 'ALL ≥450%', filterReason: 'Eligible (Scenario 2: Daily/Wk/Mo ≥450%)' };
+  // Rule v3: Kill penny-option margin traps ($0.05/$2.00 options locking full short collateral!)
+  const minPrem = asset === 'BTC' ? 10.0 : 1.5;
+  if (buyPrice < minPrem) {
+    return {
+      simEligible: false,
+      simRuleTag: '',
+      filterReason: `Blocked: Penny option ($${buyPrice.toFixed(2)} < $${minPrem.toFixed(2)} min)`,
+    };
   }
 
-  // Anti-liquidation safety gates on standard >=100% opportunities
+  // Case 3 (Universal Override): >= 700% bypasses DTE & soft gates (still passed penny floor & INR > 0)
+  if (diffPct >= 700) {
+    return { simEligible: true, simRuleTag: 'ANY ≥700%', filterReason: 'Eligible (Rule v3 · Case 3: ≥700%)' };
+  }
+
+  // Anti-liquidation safety gates
   const dteHrs = dteDays * 24;
   if (cfg.enforceS2DPinGate && dir === 'S2D' && dteHrs <= cfg.blockNakedS2DWithinHrs) {
     return {
@@ -596,27 +619,37 @@ export function evaluateSimEligibility(params: {
     };
   }
 
-  if (diffPct >= 100) {
-    if (bucket === 'TODAY_NEXT') {
-      return { simEligible: true, simRuleTag: '0–1D ≥100%', filterReason: 'Eligible (Rule 1: 0–1 DTE ≥100%)' };
-    }
-    if (dteDays < 2.5) {
-      return {
-        simEligible: true,
-        simRuleTag: '<2.5D ≥100%',
-        filterReason: `Eligible (Wk/Mo <2.5d Exception: ${dteDays.toFixed(1)}d & ≥100%)`,
-      };
-    }
+  // Rule v3: Capital-Efficiency Gate (even 100%-450% spreads must pay real ROC on margin!)
+  const effOk = rocInrPerDay >= 0.5 || (dir === 'D2S' && rocInrPct >= 2.0);
+  if (!effOk) {
     return {
       simEligible: false,
       simRuleTag: '',
-      filterReason: `${bucket === 'WEEKLY' ? 'Weekly' : 'Monthly'} (${dteDays.toFixed(1)}d ≥ 2.5d) requires ≥450% (has ${diffPct.toFixed(1)}%)`,
+      filterReason: `Blocked: Low ROC (${rocInrPerDay.toFixed(2)}%/d < 0.50%/d & D→S ROC ${rocInrPct.toFixed(2)}% < 2%)`,
+    };
+  }
+
+  if (diffPct >= 450) {
+    return { simEligible: true, simRuleTag: 'ALL ≥450%', filterReason: 'Eligible (Rule v3 · ≥450% High ROC)' };
+  }
+  if (diffPct >= 100 && (bucket === 'TODAY_NEXT' || dteDays < 2.5)) {
+    return {
+      simEligible: true,
+      simRuleTag: bucket === 'TODAY_NEXT' ? '0–1D ≥100%' : '<2.5D ≥100%',
+      filterReason: `Eligible (Rule v3 · ≥100% @ ${rocInrPerDay.toFixed(2)}%/d)`,
+    };
+  }
+  if (dir === 'D2S' && rocInrPct >= 2.0) {
+    return {
+      simEligible: true,
+      simRuleTag: 'D→S ≥2%ROC',
+      filterReason: `Eligible (Rule v3 · Safe D→S ${rocInrPct.toFixed(2)}% INR ROC)`,
     };
   }
   return {
-    simEligible: false,
-    simRuleTag: '',
-    filterReason: `Diff ${diffPct.toFixed(1)}% < 100% minimum threshold`,
+    simEligible: true,
+    simRuleTag: 'FAST ≥0.5%/d',
+    filterReason: `Eligible (Rule v3 · Fast Growth ${rocInrPerDay.toFixed(2)}%/d)`,
   };
 }
 
@@ -681,6 +714,12 @@ export function buildArbitrageRows(
             ? 'MED'
             : 'LOW';
 
+      const deltaCfg = VENUE_SPECS.DELTA;
+      const secondCfg = VENUE_SPECS[secondVenue];
+      const totalMargin1Inr = deltaMargin1 * deltaCfg.fx + secondMargin1 * secondCfg.fx;
+      const rocInrPct = totalMargin1Inr > 0 ? (econ.finalNetInr / totalMargin1Inr) * 100 : 0;
+      const rocInrPerDay = rocInrPct / Math.max(0.5, expInfo.dteDays);
+
       const { simEligible, simRuleTag, filterReason } = evaluateSimEligibility({
         asset: d.asset,
         diffPct: econ.diffPct,
@@ -690,16 +729,14 @@ export function buildArbitrageRows(
         dteDays: expInfo.dteDays,
         dir,
         absDelta: greeks.absDelta,
+        buyPrice,
+        finalNetInr: econ.finalNetInr,
+        rocInrPct,
+        rocInrPerDay,
         riskCfg,
       });
 
       if (simEligible) simEligCount++;
-
-      const deltaCfg = VENUE_SPECS.DELTA;
-      const secondCfg = VENUE_SPECS[secondVenue];
-      const totalMargin1Inr = deltaMargin1 * deltaCfg.fx + secondMargin1 * secondCfg.fx;
-      const rocInrPct = totalMargin1Inr > 0 ? (econ.finalNetInr / totalMargin1Inr) * 100 : 0;
-      const rocInrPerDay = rocInrPct / Math.max(0.5, expInfo.dteDays);
 
       rows.push({
         uid: `${key}|${dir}`,
